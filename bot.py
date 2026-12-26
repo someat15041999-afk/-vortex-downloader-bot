@@ -1,109 +1,174 @@
-import asyncio
 import os
-from aiogram import Bot, Dispatcher, types
+import asyncio
+import uuid
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 from aiogram.filters import CommandStart
-from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.storage.memory import MemoryStorage
+from yt_dlp import YoutubeDL
 
 TOKEN = os.getenv("BOT_TOKEN")
+DOWNLOAD_DIR = Path("/tmp/vortex_downloads")
+DOWNLOAD_DIR.mkdir(exist_ok=True)
 
 bot = Bot(token=TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
+dp = Dispatcher()
 
 
 class DownloadState(StatesGroup):
-    waiting_link = State()
+    waiting_video = State()
+    waiting_mp3 = State()
     waiting_quality = State()
 
 
-def main_menu():
-    builder = ReplyKeyboardBuilder()
-    builder.button(text="🎬 Скачать видео")
-    builder.button(text="🎵 Скачать MP3")
-    builder.button(text="❌ Отмена")
-    builder.adjust(1)
-    return builder.as_markup(resize_keyboard=True)
+menu = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🎬 Скачать видео")],
+        [KeyboardButton(text="🎵 Скачать MP3")],
+        [KeyboardButton(text="❌ Отмена")]
+    ],
+    resize_keyboard=True
+)
 
 
 @dp.message(CommandStart())
-async def start(message: types.Message, state: FSMContext):
-    await state.clear()
+async def start(message: Message):
     await message.answer(
-        "Привет! Я Vortex Downloader 🤖\n\n"
-        "Выбери, что хочешь получить:",
-        reply_markup=main_menu()
+        "Привет! Я Vortex Downloader.\n\n"
+        "Отправь ссылку на разрешённое для скачивания видео.",
+        reply_markup=menu
     )
 
 
-@dp.message(lambda message: message.text == "🎬 Скачать видео")
-async def video(message: types.Message, state: FSMContext):
-    await state.update_data(format="video")
-    await state.set_state(DownloadState.waiting_link)
-    await message.answer("🎬 Отправь ссылку на своё видео или видео, которое разрешено скачивать.")
-
-
-@dp.message(lambda message: message.text == "🎵 Скачать MP3")
-async def audio(message: types.Message, state: FSMContext):
-    await state.update_data(format="audio")
-    await state.set_state(DownloadState.waiting_link)
-    await message.answer("🎵 Отправь ссылку на разрешённое для скачивания видео.")
-
-
-@dp.message(lambda message: message.text == "❌ Отмена")
-async def cancel(message: types.Message, state: FSMContext):
+@dp.message(F.text == "❌ Отмена")
+async def cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Действие отменено.", reply_markup=main_menu())
+    await message.answer("Действие отменено.", reply_markup=menu)
 
 
-@dp.message(DownloadState.waiting_link)
-async def get_link(message: types.Message, state: FSMContext):
-    link = message.text.strip() if message.text else ""
+@dp.message(F.text == "🎬 Скачать видео")
+async def video_start(message: Message, state: FSMContext):
+    await state.set_state(DownloadState.waiting_video)
+    await message.answer("Отправь ссылку на видео.")
 
-    if "youtube.com" not in link and "youtu.be" not in link:
-        await message.answer("❗ Отправь корректную ссылку YouTube.")
-        return
 
-    await state.update_data(link=link)
-    data = await state.get_data()
+@dp.message(F.text == "🎵 Скачать MP3")
+async def mp3_start(message: Message, state: FSMContext):
+    await state.set_state(DownloadState.waiting_mp3)
+    await message.answer("Отправь ссылку на видео для извлечения аудио.")
 
-    if data["format"] == "audio":
-        await message.answer(
-            "🎵 Ссылка получена!\n"
-            "Обработку MP3 подключим следующим этапом."
-        )
-        await state.clear()
-        return
 
-    builder = InlineKeyboardBuilder()
-
-    for quality in ["360p", "480p", "720p", "1080p"]:
-        builder.button(text=quality, callback_data=f"quality_{quality}")
-
-    builder.adjust(2)
-
+@dp.message(DownloadState.waiting_video)
+async def video_link(message: Message, state: FSMContext):
+    await state.update_data(url=message.text)
     await state.set_state(DownloadState.waiting_quality)
-    await message.answer(
-        "⚙️ Выбери качество видео:",
-        reply_markup=builder.as_markup()
+
+    quality_menu = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="360p"), KeyboardButton(text="480p")],
+            [KeyboardButton(text="720p"), KeyboardButton(text="1080p")],
+            [KeyboardButton(text="❌ Отмена")]
+        ],
+        resize_keyboard=True
     )
 
+    await message.answer("Выбери качество видео:", reply_markup=quality_menu)
 
-@dp.callback_query(DownloadState.waiting_quality)
-async def choose_quality(callback: types.CallbackQuery, state: FSMContext):
-    quality = callback.data.replace("quality_", "")
 
-    await callback.message.edit_text(
-        f"✅ Выбрано качество: {quality}\n\n"
-        "Функцию загрузки подключим следующим этапом."
-    )
+async def download_file(url, mode, quality=None):
+    filename = str(uuid.uuid4())
+    output = str(DOWNLOAD_DIR / filename)
 
-    await callback.answer()
+    options = {
+        "outtmpl": output + ".%(ext)s",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": 49 * 1024 * 1024,
+    }
+
+    if mode == "video":
+        options["format"] = (
+            f"bestvideo[height<={quality}]+bestaudio/"
+            f"best[height<={quality}]"
+        )
+        options["merge_output_format"] = "mp4"
+    else:
+        options["format"] = "bestaudio/best"
+
+    def run_download():
+        with YoutubeDL(options) as ydl:
+            ydl.download([url])
+
+    await asyncio.to_thread(run_download)
+
+    files = list(DOWNLOAD_DIR.glob(filename + ".*"))
+
+    if not files:
+        raise Exception("Файл не найден после скачивания.")
+
+    return files[0]
+
+
+@dp.message(DownloadState.waiting_quality)
+async def video_quality(message: Message, state: FSMContext):
+    if message.text not in ["360p", "480p", "720p", "1080p"]:
+        await message.answer("Выбери качество кнопкой.")
+        return
+
+    data = await state.get_data()
     await state.clear()
+
+    status = await message.answer("⏳ Скачиваю видео...")
+
+    try:
+        file = await download_file(data["url"], "video", message.text[:-1])
+
+        await status.edit_text("📤 Отправляю видео...")
+
+        if file.stat().st_size > 49 * 1024 * 1024:
+            raise Exception("Файл превышает лимит отправки Telegram.")
+
+        from aiogram.types import FSInputFile
+        await message.answer_video(FSInputFile(file), caption="Готово! 🎬")
+
+        file.unlink(missing_ok=True)
+
+    except Exception as e:
+        await status.edit_text(f"Не удалось скачать видео: {e}")
+
+
+@dp.message(DownloadState.waiting_mp3)
+async def mp3_download(message: Message, state: FSMContext):
+    await state.clear()
+    status = await message.answer("⏳ Скачиваю аудио...")
+
+    try:
+        file = await download_file(message.text, "audio")
+
+        if file.stat().st_size > 49 * 1024 * 1024:
+            raise Exception("Файл превышает лимит отправки Telegram.")
+
+        from aiogram.types import FSInputFile
+        await message.answer_document(
+            FSInputFile(file),
+            caption="Аудио скачано! 🎵"
+        )
+
+        file.unlink(missing_ok=True)
+        await status.delete()
+
+    except Exception as e:
+        await status.edit_text(f"Не удалось скачать аудио: {e}")
 
 
 async def main():
+    if not TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в Railway Variables")
+
     await dp.start_polling(bot)
 
 
